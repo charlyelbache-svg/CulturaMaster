@@ -1,6 +1,7 @@
 package com.culturamaster.app
 
 import android.os.Bundle
+import org.json.JSONObject
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
@@ -32,18 +33,75 @@ private val Gold = Color(0xFFE5B95C)
 private val Cream = Color(0xFFF5F0E5)
 private val Muted = Color(0xFF9AA8BC)
 private val Teal = Color(0xFF57C7B5)
+private val CorrectGreen = Color(0xFF17483F)
+private val WrongRed = Color(0xFF592D36)
+
+data class QuizQuestion(
+    val id: String,
+    val question: String,
+    val category: String,
+    val subcategory: String,
+    val difficulty: String,
+    val options: List<String>,
+    val correctIndex: Int,
+    val correctAnswer: String,
+    val explanation: String
+)
+
+private fun loadQuestionBank(activity: ComponentActivity): List<QuizQuestion> {
+    val jsonText = activity.assets.open("questions/CULTURA_MASTER_LOTE_01.json")
+        .bufferedReader(Charsets.UTF_8).use { it.readText() }
+    val root = JSONObject(jsonText)
+    val array = root.getJSONArray("questions")
+    val result = ArrayList<QuizQuestion>(array.length())
+    for (i in 0 until array.length()) {
+        val item = array.getJSONObject(i)
+        val optionsJson = item.getJSONArray("options")
+        val options = (0 until optionsJson.length()).map { optionsJson.getString(it) }
+        val correctIndex = item.getInt("correct_option_index")
+        require(options.size == 4) { "La pregunta ${item.optString("id")} no tiene cuatro opciones." }
+        require(correctIndex in options.indices) { "Índice correcto inválido en ${item.optString("id")}." }
+        require(options[correctIndex] == item.getString("correct_answer")) {
+            "La respuesta correcta no coincide en ${item.optString("id")}."
+        }
+        result.add(
+            QuizQuestion(
+                id = item.getString("id"),
+                question = item.getString("question"),
+                category = item.getString("category"),
+                subcategory = item.optString("subcategory"),
+                difficulty = item.optString("difficulty"),
+                options = options,
+                correctIndex = correctIndex,
+                correctAnswer = item.getString("correct_answer"),
+                explanation = item.optString("explanation")
+            )
+        )
+    }
+    require(result.size == root.getInt("question_count")) {
+        "El banco declara ${root.getInt("question_count")} preguntas, pero contiene ${result.size}."
+    }
+    return result
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { CulturaMasterApp() }
+        val bankResult = runCatching { loadQuestionBank(this) }
+        setContent {
+            CulturaMasterApp(
+                questionBank = bankResult.getOrNull().orEmpty(),
+                loadError = bankResult.exceptionOrNull()?.message
+            )
+        }
     }
 }
 
 @Composable
-fun CulturaMasterApp() {
+fun CulturaMasterApp(questionBank: List<QuizQuestion>, loadError: String?) {
     var screen by remember { mutableStateOf("home") }
-    var selectedCategory by remember { mutableStateOf("Cultura general") }
+    var selectedCategory by remember { mutableStateOf("Todas las categorías") }
+    var sessionQuestions by remember { mutableStateOf<List<QuizQuestion>>(emptyList()) }
     var questionIndex by remember { mutableIntStateOf(0) }
     var score by remember { mutableIntStateOf(0) }
     var selectedAnswer by remember { mutableIntStateOf(-1) }
@@ -54,34 +112,64 @@ fun CulturaMasterApp() {
         onBackground = Cream, onSurface = Cream
     )) {
         Surface(Modifier.fillMaxSize(), color = Night) {
-            when (screen) {
-                "quiz" -> QuizScreen(
-                    category = selectedCategory, questionIndex = questionIndex,
-                    score = score, selectedAnswer = selectedAnswer, answered = answered,
-                    onAnswer = { answer ->
-                        if (!answered) {
-                            selectedAnswer = answer
-                            answered = true
-                            if (answer == sampleQuestions[questionIndex].third) score += 10
-                        }
-                    },
-                    onNext = {
-                        if (questionIndex >= 4) screen = "result"
-                        else {
-                            questionIndex++
-                            selectedAnswer = -1
-                            answered = false
-                        }
-                    },
-                    onExit = { screen = "home" }
-                )
-                "result" -> ResultScreen(score) {
-                    score = 0; questionIndex = 0; selectedAnswer = -1
-                    answered = false; screen = "home"
+            when {
+                loadError != null -> LoadErrorScreen(loadError)
+                screen == "quiz" && sessionQuestions.isNotEmpty() -> {
+                    val current = sessionQuestions[questionIndex.coerceIn(sessionQuestions.indices)]
+                    QuizScreen(
+                        question = current,
+                        questionIndex = questionIndex,
+                        totalQuestions = sessionQuestions.size,
+                        score = score,
+                        selectedAnswer = selectedAnswer,
+                        answered = answered,
+                        onAnswer = { answer ->
+                            if (!answered) {
+                                selectedAnswer = answer
+                                answered = true
+                                if (answer == current.correctIndex) score += 10
+                            }
+                        },
+                        onNext = {
+                            if (questionIndex >= sessionQuestions.lastIndex) screen = "result"
+                            else {
+                                questionIndex++
+                                selectedAnswer = -1
+                                answered = false
+                            }
+                        },
+                        onExit = { screen = "home" }
+                    )
                 }
+                screen == "result" -> ResultScreen(
+                    score = score,
+                    totalQuestions = sessionQuestions.size,
+                    onHome = {
+                        score = 0
+                        questionIndex = 0
+                        selectedAnswer = -1
+                        answered = false
+                        sessionQuestions = emptyList()
+                        screen = "home"
+                    }
+                )
                 else -> HomeScreen(
-                    onStart = { screen = "quiz" },
-                    onCategory = { selectedCategory = it }
+                    questionCount = questionBank.size,
+                    selectedCategory = selectedCategory,
+                    onCategory = { selectedCategory = it },
+                    onStart = {
+                        val filtered = if (selectedCategory == "Todas las categorías") {
+                            questionBank
+                        } else {
+                            questionBank.filter { it.category == selectedCategory }
+                        }
+                        sessionQuestions = filtered.shuffled().take(5)
+                        questionIndex = 0
+                        score = 0
+                        selectedAnswer = -1
+                        answered = false
+                        if (sessionQuestions.isNotEmpty()) screen = "quiz"
+                    }
                 )
             }
         }
@@ -89,14 +177,41 @@ fun CulturaMasterApp() {
 }
 
 @Composable
-fun HomeScreen(onStart: () -> Unit, onCategory: (String) -> Unit) {
+fun LoadErrorScreen(message: String) {
+    Column(
+        Modifier.fillMaxSize().background(Night).padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(Icons.Default.ErrorOutline, null, tint = Gold, modifier = Modifier.size(48.dp))
+        Spacer(Modifier.height(16.dp))
+        Text("NO SE PUDO CARGAR EL BANCO", color = Gold, fontWeight = FontWeight.Black)
+        Spacer(Modifier.height(10.dp))
+        Text(message, color = Cream, textAlign = TextAlign.Center, fontSize = 13.sp)
+        Text("Comprueba que el archivo JSON esté en app/src/main/assets/questions/.",
+            color = Muted, textAlign = TextAlign.Center, fontSize = 12.sp,
+            modifier = Modifier.padding(top = 12.dp))
+    }
+}
+
+@Composable
+fun HomeScreen(
+    questionCount: Int,
+    selectedCategory: String,
+    onCategory: (String) -> Unit,
+    onStart: () -> Unit
+) {
     val categories = listOf(
+        Triple("Todas las categorías", "Mezcla de las ocho categorías", "🎓"),
         Triple("Historia", "Civilizaciones, personajes y acontecimientos", "🏛️"),
         Triple("Ciencia", "Descubrimientos y curiosidades", "⚗️"),
         Triple("Geografía", "Países, capitales y lugares", "🌍"),
-        Triple("Arte y cultura", "Música, literatura y grandes obras", "🎭")
+        Triple("Arte y cultura", "Música, literatura y grandes obras", "🎭"),
+        Triple("Deportes", "Disciplinas, reglas y grandes atletas", "🏅"),
+        Triple("Tecnología", "Informática, inventos e innovación", "💻"),
+        Triple("Naturaleza", "Animales, plantas y medioambiente", "🌿"),
+        Triple("Conocimientos generales", "Curiosidades y cultura cotidiana", "💡")
     )
-    var chosen by remember { mutableStateOf("Cultura general") }
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
             .background(Brush.verticalGradient(listOf(Color(0xFF111C31), Night, Night)))
@@ -122,7 +237,13 @@ fun HomeScreen(onStart: () -> Unit, onCategory: (String) -> Unit) {
         Text("Demuestra lo que sabes. Y procura que sea algo.",
             color = Muted, fontSize = 13.sp, textAlign = TextAlign.Center,
             modifier = Modifier.padding(top = 6.dp))
-        Spacer(Modifier.height(22.dp))
+        Spacer(Modifier.height(15.dp))
+        Surface(color = Panel2, shape = RoundedCornerShape(12.dp)) {
+            Text("$questionCount preguntas disponibles",
+                color = Teal, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp))
+        }
+        Spacer(Modifier.height(18.dp))
         Button(
             onClick = onStart,
             modifier = Modifier.fillMaxWidth().height(56.dp),
@@ -137,17 +258,14 @@ fun HomeScreen(onStart: () -> Unit, onCategory: (String) -> Unit) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("ELIGE TU TERRENO", color = Cream, fontSize = 13.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
             Spacer(Modifier.weight(1f))
-            Text("4 CATEGORÍAS", color = Muted, fontSize = 10.sp)
+            Text("8 CATEGORÍAS", color = Muted, fontSize = 10.sp)
         }
         Spacer(Modifier.height(12.dp))
         categories.forEach { (name, desc, emoji) ->
-            CategoryCard(name, desc, emoji, chosen == name) {
-                chosen = name
-                onCategory(name)
-            }
+            CategoryCard(name, desc, emoji, selectedCategory == name) { onCategory(name) }
             Spacer(Modifier.height(9.dp))
         }
-        Text("VERSIÓN 1.0  •  EL CONOCIMIENTO NO MUERDE. ÉL SÍ.",
+        Text("5 PREGUNTAS POR PARTIDA  •  10 PUNTOS POR ACIERTO",
             color = Muted.copy(.7f), fontSize = 9.sp, letterSpacing = 1.sp,
             textAlign = TextAlign.Center, modifier = Modifier.padding(top = 15.dp, bottom = 8.dp))
     }
@@ -162,7 +280,6 @@ fun ProfessorPortrait() {
         contentAlignment = Alignment.Center
     ) {
         Box(Modifier.fillMaxSize().clip(CircleShape).background(Panel), contentAlignment = Alignment.Center) {
-            // Placeholder mascot illustration built from Compose shapes; replaceable with final character art.
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Box(
                     Modifier.size(width = 94.dp, height = 91.dp)
@@ -215,76 +332,105 @@ fun CategoryCard(name: String, desc: String, emoji: String, selected: Boolean, o
     }
 }
 
-private val sampleQuestions = listOf(
-    Triple("¿Cuál es el planeta más grande del sistema solar?", listOf("Marte", "Júpiter", "Venus", "Mercurio"), 1),
-    Triple("¿En qué continente se encuentra Egipto?", listOf("Europa", "Asia", "África", "Oceanía"), 2),
-    Triple("¿Quién pintó la Mona Lisa?", listOf("Van Gogh", "Picasso", "Leonardo da Vinci", "Dalí"), 2),
-    Triple("¿Cuál es el símbolo químico del oro?", listOf("Ag", "Au", "Fe", "O"), 1),
-    Triple("¿Cuántos lados tiene un hexágono?", listOf("Cinco", "Seis", "Siete", "Ocho"), 1)
-)
-
 @Composable
 fun QuizScreen(
-    category: String, questionIndex: Int, score: Int, selectedAnswer: Int, answered: Boolean,
-    onAnswer: (Int) -> Unit, onNext: () -> Unit, onExit: () -> Unit
+    question: QuizQuestion,
+    questionIndex: Int,
+    totalQuestions: Int,
+    score: Int,
+    selectedAnswer: Int,
+    answered: Boolean,
+    onAnswer: (Int) -> Unit,
+    onNext: () -> Unit,
+    onExit: () -> Unit
 ) {
-    val q = sampleQuestions[questionIndex.coerceIn(0, sampleQuestions.lastIndex)]
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onExit) { Icon(Icons.Default.Close, null, tint = Muted) }
             Column(Modifier.weight(1f)) {
-                Text(category.uppercase(), color = Gold, fontSize = 10.sp, letterSpacing = 2.sp, fontWeight = FontWeight.Bold)
+                Text(question.category.uppercase(), color = Gold, fontSize = 10.sp, letterSpacing = 2.sp, fontWeight = FontWeight.Bold)
                 Text("DESAFÍO DE CULTURA", color = Cream, fontSize = 16.sp, fontWeight = FontWeight.Bold)
             }
             Text("$score pts", color = Gold, fontWeight = FontWeight.Bold)
         }
         Spacer(Modifier.height(15.dp))
         LinearProgressIndicator(
-            progress = { (questionIndex + 1) / 5f },
+            progress = { (questionIndex + 1) / totalQuestions.toFloat() },
             modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
             color = Gold, trackColor = Panel2
         )
-        Text("PREGUNTA ${questionIndex + 1} DE 5", color = Muted, fontSize = 11.sp,
-            modifier = Modifier.padding(top = 10.dp))
-        Spacer(Modifier.height(28.dp))
+        Text("PREGUNTA ${questionIndex + 1} DE $totalQuestions",
+            color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 10.dp))
+        Spacer(Modifier.height(25.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             ProfessorPortraitSmall()
             Spacer(Modifier.width(12.dp))
             Surface(color = Panel2, shape = RoundedCornerShape(14.dp)) {
-                Text(if (!answered) "A ver si esta vez piensas antes de responder..." else if (selectedAnswer == q.third) "Vaya. ¡Una respuesta correcta! No te acostumbres." else "Impresionante... y no en el buen sentido.",
-                    color = Cream, fontSize = 12.sp, modifier = Modifier.padding(12.dp))
+                Text(
+                    if (!answered) "Lee con atención y elige una respuesta."
+                    else if (selectedAnswer == question.correctIndex) "¡Respuesta correcta!"
+                    else "Respuesta incorrecta. Revisa la explicación.",
+                    color = Cream, fontSize = 12.sp, modifier = Modifier.padding(12.dp)
+                )
             }
         }
-        Spacer(Modifier.height(30.dp))
-        Text(q.first, color = Cream, fontSize = 23.sp, fontWeight = FontWeight.Bold, lineHeight = 30.sp)
+        Spacer(Modifier.height(25.dp))
+        Text(question.question, color = Cream, fontSize = 23.sp, fontWeight = FontWeight.Bold, lineHeight = 30.sp)
+        Text("${question.subcategory}  •  ${question.difficulty}",
+            color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 9.dp))
         Spacer(Modifier.height(22.dp))
-        q.second.forEachIndexed { index, answer ->
+        question.options.forEachIndexed { index, answer ->
             val bg = when {
-                answered && index == q.third -> Color(0xFF17483F)
-                answered && selectedAnswer == index -> Color(0xFF592D36)
+                answered && index == question.correctIndex -> CorrectGreen
+                answered && selectedAnswer == index -> WrongRed
                 else -> Panel
             }
             Surface(
-                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp).clickable { onAnswer(index) },
+                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
+                    .clickable(enabled = !answered) { onAnswer(index) },
                 color = bg, shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, if (answered && (index == q.third || selectedAnswer == index)) Gold.copy(.65f) else Color(0xFF29364A))
+                border = BorderStroke(
+                    1.dp,
+                    if (answered && (index == question.correctIndex || selectedAnswer == index))
+                        Gold.copy(.65f) else Color(0xFF29364A)
+                )
             ) {
                 Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text("${'A' + index}", color = Gold, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.width(14.dp))
                     Text(answer, color = Cream, fontSize = 14.sp)
                     Spacer(Modifier.weight(1f))
-                    if (answered && index == q.third) Icon(Icons.Default.Check, null, tint = Teal)
+                    if (answered && index == question.correctIndex) Icon(Icons.Default.Check, null, tint = Teal)
+                    else if (answered && selectedAnswer == index) Icon(Icons.Default.Close, null, tint = Color(0xFFFF9A9A))
                 }
             }
         }
-        Spacer(Modifier.height(15.dp))
-        Button(onClick = onNext, enabled = answered, modifier = Modifier.fillMaxWidth().height(52.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Night),
-            shape = RoundedCornerShape(14.dp)) {
-            Text(if (questionIndex == 4) "VER RESULTADO" else "SIGUIENTE PREGUNTA", fontWeight = FontWeight.Bold)
-            Spacer(Modifier.width(6.dp)); Icon(Icons.Default.ArrowForward, null)
+        if (answered) {
+            Surface(
+                color = Panel2, shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Text("EXPLICACIÓN", color = Gold, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.3.sp)
+                    Text(question.explanation, color = Cream, fontSize = 13.sp, lineHeight = 19.sp,
+                        modifier = Modifier.padding(top = 6.dp))
+                }
+            }
         }
+        Spacer(Modifier.height(17.dp))
+        Button(
+            onClick = onNext,
+            enabled = answered,
+            modifier = Modifier.fillMaxWidth().height(52.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Night),
+            shape = RoundedCornerShape(14.dp)
+        ) {
+            Text(if (questionIndex == totalQuestions - 1) "VER RESULTADO" else "SIGUIENTE PREGUNTA",
+                fontWeight = FontWeight.Bold)
+            Spacer(Modifier.width(6.dp))
+            Icon(Icons.Default.ArrowForward, null)
+        }
+        Spacer(Modifier.height(12.dp))
     }
 }
 
@@ -296,20 +442,34 @@ fun ProfessorPortraitSmall() {
 }
 
 @Composable
-fun ResultScreen(score: Int, onHome: () -> Unit) {
-    Column(Modifier.fillMaxSize().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+fun ResultScreen(score: Int, totalQuestions: Int, onHome: () -> Unit) {
+    Column(
+        Modifier.fillMaxSize().padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
         ProfessorPortrait()
         Spacer(Modifier.height(20.dp))
         Text("RESULTADO FINAL", color = Gold, fontSize = 13.sp, letterSpacing = 3.sp, fontWeight = FontWeight.Bold)
-        Text("$score / 50", color = Cream, fontSize = 42.sp, fontWeight = FontWeight.Black)
-        Text(when {
-            score == 50 -> "No está mal. Casi pareces inteligente."
-            score >= 30 -> "Aceptable. He visto cosas peores."
-            else -> "Necesitamos hablar de tus decisiones."
-        }, color = Muted, textAlign = TextAlign.Center, fontSize = 15.sp)
+        Text("$score / ${totalQuestions * 10}", color = Cream, fontSize = 42.sp, fontWeight = FontWeight.Black)
+        Text("${score / 10} respuestas correctas de $totalQuestions",
+            color = Teal, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        Text(
+            when {
+                score == totalQuestions * 10 -> "¡Partida perfecta!"
+                score >= totalQuestions * 7 -> "¡Buen trabajo! Sigue aprendiendo."
+                score >= totalQuestions * 4 -> "Vas progresando. Hay más por descubrir."
+                else -> "La práctica hace al maestro. Inténtalo otra vez."
+            },
+            color = Muted, textAlign = TextAlign.Center, fontSize = 15.sp,
+            modifier = Modifier.padding(top = 10.dp)
+        )
         Spacer(Modifier.height(28.dp))
-        Button(onClick = onHome, modifier = Modifier.fillMaxWidth().height(54.dp),
+        Button(
+            onClick = onHome,
+            modifier = Modifier.fillMaxWidth().height(54.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Night),
-            shape = RoundedCornerShape(14.dp)) { Text("VOLVER AL INICIO", fontWeight = FontWeight.Bold) }
+            shape = RoundedCornerShape(14.dp)
+        ) { Text("VOLVER AL INICIO", fontWeight = FontWeight.Bold) }
     }
 }
