@@ -1,0 +1,98 @@
+name: Build CulturaMaster APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main", "master" ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Clean and build APK
+        run: gradle --no-daemon clean assembleDebug
+
+      - name: Verify local APK and prepare candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          unzip -t "$APK"
+          mkdir -p "$RUNNER_TEMP/apk-candidate"
+          cp "$APK" "$RUNNER_TEMP/apk-candidate/app-debug.apk"
+          cd "$RUNNER_TEMP/apk-candidate"
+          sha256sum app-debug.apk > app-debug.apk.sha256
+          echo "Local APK verified before upload."
+          cat app-debug.apk.sha256
+          stat -c 'APK size: %s bytes' app-debug.apk
+
+      - name: Upload candidate artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CulturaMaster-APK-CANDIDATO
+          path: ${{ runner.temp }}/apk-candidate/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+      - name: Download candidate artifact back from GitHub
+        uses: actions/download-artifact@v4
+        with:
+          name: CulturaMaster-APK-CANDIDATO
+          path: ${{ runner.temp }}/candidate-roundtrip
+
+      - name: Verify candidate round-trip
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/candidate-roundtrip"
+          sha256sum -c app-debug.apk.sha256
+          unzip -t app-debug.apk
+          echo "Candidate passed GitHub upload/download round-trip."
+
+      - name: Upload final verified artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CulturaMaster-APK-v1.1-VERIFICADA
+          path: ${{ runner.temp }}/candidate-roundtrip/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - name: Download final artifact back from GitHub
+        uses: actions/download-artifact@v4
+        with:
+          name: CulturaMaster-APK-v1.1-VERIFICADA
+          path: ${{ runner.temp }}/final-roundtrip
+
+      - name: Final artifact integrity check
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/final-roundtrip"
+          sha256sum -c app-debug.apk.sha256
+          unzip -t app-debug.apk
+          echo "FINAL ARTIFACT PASSED THE ROUND-TRIP CHECK."
+          {
+            echo "## CulturaMaster APK verificada"
+            echo "- APK: app-debug.apk"
+            echo "- SHA-256: $(awk '{print $1}' app-debug.apk.sha256)"
+            echo "- Round-trip por GitHub: correcto"
+            echo "- ZIP interno de la APK: correcto"
+          } >> "$GITHUB_STEP_SUMMARY"
